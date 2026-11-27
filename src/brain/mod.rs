@@ -30,6 +30,9 @@ pub trait TurnIo {
     /// Speakable text as it streams in. It is printed, and spoken sentence by
     /// sentence (code blocks are shown, not read out).
     fn say(&mut self, text: &str);
+    /// A sentence just ended: speak what is buffered now, without waiting
+    /// for the next text (which may be seconds away).
+    fn end_sentence(&mut self);
     /// A fresh reply starts (after a tool result the model writes anew).
     fn new_reply(&mut self);
     /// Runs one local tool. `None` when the tool has nothing to return now

@@ -192,6 +192,9 @@ impl TurnIo for Watch {
         }
     }
     fn new_reply(&mut self) {}
+    fn end_sentence(&mut self) {
+        self.said.push((Instant::now(), "|".to_string()));
+    }
     fn call_tool(&mut self, name: &str, args: &str) -> Option<String> {
         self.tools.push((name.to_string(), args.to_string()));
         Some(format!("{name} ran"))
@@ -246,9 +249,9 @@ fn deltas_are_spoken_as_they_stream_not_after_done() {
     let mut io = Watch::default();
     b.turn(say("hi"), &mut io);
 
-    assert_eq!(io.text(), "Hello there. Second sentence.");
+    assert_eq!(io.text(), "Hello there. | Second sentence.|");
     assert!(io.failures.is_empty(), "{:?}", io.failures);
-    let gap = io.said[1].0 - io.said[0].0;
+    let gap = io.said[2].0 - io.said[1].0;
     assert!(gap >= Duration::from_millis(300), "the first delta waited for the second: {gap:?}");
 
     let turn = &mock.seen("/v1/turn")[0];
@@ -260,6 +263,25 @@ fn deltas_are_spoken_as_they_stream_not_after_done() {
     assert_eq!(turn.body["client"]["name"], CLIENT_NAME);
     assert_eq!(turn.body["client"]["machine"], "test-box");
     assert_eq!(turn.body["tools"].as_array().unwrap().len(), tools::all().len());
+}
+
+#[test]
+fn an_early_ack_is_spoken_at_once_and_spaced_from_the_answer() {
+    let mock = Mock::start(vec![
+        Step::Event("delta", json!({"text": "On it."})),
+        Step::Sleep(400),
+        Step::Event("delta", json!({"text": "The answer"})),
+        Step::Event("delta", json!({"text": " is here."})),
+        Step::Event("done", json!({"text": "..."})),
+    ]);
+    let mut b = brain(&mock, 5_000);
+    let mut io = Watch::default();
+    b.turn(say("hi"), &mut io);
+    // The ack's sentence ends (|) before the answer arrives, and they read apart.
+    assert_eq!(io.text(), "On it.| The answer is here.|");
+    let ack_spoken = io.said[1].0;
+    let answer = io.said[2].0;
+    assert!(answer - ack_spoken >= Duration::from_millis(300), "the ack waited for the answer");
 }
 
 #[test]
@@ -288,7 +310,7 @@ fn a_tool_call_runs_locally_and_its_result_goes_back_on_the_open_turn() {
     b.turn(say("volume thirty"), &mut io);
 
     assert_eq!(io.tools, vec![("set_volume".to_string(), r#"{"volume":30}"#.to_string())]);
-    assert_eq!(io.text(), "Setting it. tool said set_volume ran.");
+    assert_eq!(io.text(), "Setting it. | tool said set_volume ran.|");
     let result = &mock.seen("/v1/tool_result")[0];
     assert_eq!(result.auth, "Bearer test-token");
     assert_eq!(result.body, json!({"session": b.session(), "id": "t1", "output": "set_volume ran"}));
@@ -306,7 +328,7 @@ fn a_tool_the_client_did_not_offer_is_refused_and_never_run() {
     b.turn(say("do it"), &mut io);
 
     assert!(io.tools.is_empty(), "{:?}", io.tools);
-    assert_eq!(io.text(), "tool failed format_disk is not a tool this client offered.");
+    assert_eq!(io.text(), "tool failed format_disk is not a tool this client offered.|");
 }
 
 #[test]

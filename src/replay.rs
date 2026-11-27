@@ -79,6 +79,9 @@ impl TurnIo for ReplayIo {
     fn new_reply(&mut self) {
         self.filter = brain::SpokenFilter::new();
     }
+    fn end_sentence(&mut self) {
+        self.feed(vec![brain::Speak::CompleteSentence]);
+    }
     fn call_tool(&mut self, name: &str, args_json: &str) -> Option<String> {
         let ms = self.ms();
         let output = match &self.tool_runner {

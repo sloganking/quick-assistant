@@ -219,6 +219,7 @@ pub mod local {
             params.set_print_realtime(false);
             params.set_print_timestamps(false);
             params.set_no_context(true);
+            params.set_audio_ctx(audio_ctx(samples.len()));
             state
                 .full(params, samples)
                 .map_err(|e| anyhow::anyhow!("whisper failed: {e:?}"))?;
@@ -228,6 +229,14 @@ pub mod local {
             }
             Ok(clean(&text))
         }
+    }
+
+    /// The encoder window for a clip: whisper always encodes 30 s (1500
+    /// frames, 50 a second) unless told less, so a 5 s question paid for 30 s
+    /// (measured 9.6 s on a laptop CPU). Sized to the clip plus a second.
+    pub fn audio_ctx(samples: usize) -> i32 {
+        let secs = samples as f64 / 16_000.0;
+        (((secs + 1.0) * 50.0).ceil() as i32 + 64).min(1500)
     }
 
     /// Drops whisper's non-speech markers ("[BLANK_AUDIO]", "(silence)").
@@ -294,6 +303,13 @@ mod tests {
         assert_eq!(resample(&vec![0.0; 44_100], 44_100, 16_000).len(), 16_000);
         assert_eq!(resample(&vec![0.5; 8_000], 8_000, 16_000).len(), 16_000);
         assert_eq!(resample(&[0.25; 10], 16_000, 16_000), vec![0.25; 10]);
+    }
+
+    #[cfg(feature = "local-stt")]
+    #[test]
+    fn the_encoder_window_follows_the_clip_and_caps_at_30_s() {
+        assert_eq!(local::audio_ctx(16_000 * 5), 364);
+        assert_eq!(local::audio_ctx(16_000 * 60), 1500);
     }
 
     #[cfg(feature = "local-stt")]

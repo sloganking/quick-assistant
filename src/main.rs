@@ -1469,6 +1469,10 @@ impl brain::TurnIo for ClientIo<'_> {
         self.filter = brain::SpokenFilter::new();
     }
 
+    fn end_sentence(&mut self) {
+        self.speak.lock().unwrap().complete_sentence();
+    }
+
     fn call_tool(&mut self, name: &str, args_json: &str) -> Option<String> {
         call_fn(name, args_json, self.llm_messages_tx.clone(), self.speak)
     }

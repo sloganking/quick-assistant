@@ -269,6 +269,7 @@ impl Brain for HttpBrain {
         let mut stream = resp.bytes_stream();
         let mut parser = SseParser::new();
         let mut displayed_label = false;
+        let mut after_sentence_end = false;
         let end = 'stream: loop {
             if io.should_stop() {
                 break StreamEnd::Stopped;
@@ -295,18 +296,28 @@ impl Brain for HttpBrain {
                 }
                 match event.event.as_str() {
                     "delta" => {
-                        let text = serde_json::from_str::<Value>(&event.data)
+                        let mut text = serde_json::from_str::<Value>(&event.data)
                             .ok()
                             .and_then(|v| v["text"].as_str().map(str::to_string))
                             .unwrap_or_default();
                         if text.is_empty() {
                             continue;
                         }
+                        // "On it." then "Your..." must not read "On it.Your".
+                        if after_sentence_end && !text.starts_with(char::is_whitespace) {
+                            text.insert(0, ' ');
+                        }
                         if !displayed_label {
                             println!("{}", colored::Colorize::truecolor("AI: ", 0, 0, 255));
                             displayed_label = true;
                         }
                         io.say(&text);
+                        // A delta that ends a sentence is spoken now: an
+                        // honest "On it." must not wait for the answer.
+                        after_sentence_end = text.trim_end().ends_with(['.', '!', '?']);
+                        if after_sentence_end && !io.should_stop() {
+                            io.end_sentence();
+                        }
                         let _ = stdout().flush();
                     }
                     "tool_call" => self.run_tool_call(&event.data, io),
