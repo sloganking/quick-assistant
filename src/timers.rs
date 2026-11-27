@@ -333,8 +333,14 @@ mod tests {
         assert!(get_timers().is_empty());
     }
 
+    /// The stopwatch is one process-wide global, and cargo runs tests in
+    /// parallel: without this lock the two stopwatch tests start and reset
+    /// each other's watch and fail at random ("Got: Stopwatch is running").
+    static STOPWATCH_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_stopwatch_basic_operations() {
+        let _one_at_a_time = STOPWATCH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // Reset stopwatch to ensure clean state
         reset_stopwatch();
 
@@ -391,6 +397,7 @@ mod tests {
 
     #[test]
     fn test_stopwatch_pause_resume() {
+        let _one_at_a_time = STOPWATCH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         reset_stopwatch();
 
         // Start stopwatch
