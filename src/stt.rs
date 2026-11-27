@@ -126,6 +126,18 @@ pub fn read_wav_16k_mono(path: &Path) -> anyhow::Result<Vec<f32>> {
     Ok(resample(&mono, spec.sample_rate, 16_000))
 }
 
+/// Whether a recording holds nothing louder than room noise: its loudest
+/// 20 ms stretch is under 0.5% of full scale RMS (room noise is ~0.1-0.3%,
+/// speech 3-30%).
+pub fn is_silent(samples: &[f32]) -> bool {
+    const WINDOW: usize = 320; // 20 ms at 16 kHz
+    const THRESHOLD: f32 = 0.005;
+    samples
+        .chunks(WINDOW)
+        .map(|w| (w.iter().map(|s| s * s).sum::<f32>() / w.len() as f32).sqrt())
+        .all(|rms| rms < THRESHOLD)
+}
+
 /// Resamples by averaging over each output sample's span of input (a box
 /// low-pass, enough for speech) and interpolating when upsampling.
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
@@ -176,7 +188,13 @@ pub mod local {
         }
 
         pub fn transcribe_file(&self, audio: &Path) -> anyhow::Result<String> {
-            self.transcribe_samples(&read_wav_16k_mono(audio)?)
+            let samples = read_wav_16k_mono(audio)?;
+            if is_silent(&samples) {
+                // whisper invents words from silence ("you", "Thank you."),
+                // which would reach the brain as if they were said.
+                return Ok(String::new());
+            }
+            self.transcribe_samples(&samples)
         }
 
         pub fn transcribe_samples(&self, samples: &[f32]) -> anyhow::Result<String> {
@@ -258,6 +276,17 @@ mod tests {
         assert_eq!(s.len(), 16_000);
         let peak = s.iter().cloned().fold(0.0f32, f32::max);
         assert!(peak > 0.2 && peak <= 1.0, "peak {peak}");
+    }
+
+    #[test]
+    fn silence_and_hiss_are_silent_but_a_voice_is_not() {
+        assert!(is_silent(&vec![0.0; 16_000]));
+        let hiss: Vec<f32> = (0..16_000).map(|i| ((i * 7919 % 200) as f32 - 100.0) / 20_000.0).collect();
+        assert!(is_silent(&hiss));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tone.wav");
+        write_wav(&p, 16_000, 1, 0.5);
+        assert!(!is_silent(&read_wav_16k_mono(&p).unwrap()));
     }
 
     #[test]
