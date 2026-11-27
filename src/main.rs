@@ -1,16 +1,11 @@
 use anyhow::Context;
 use arboard::{Clipboard as ImageClipboard, ImageData};
-use async_openai::types::{
-    ChatCompletionFunctionsArgs, ChatCompletionRequestFunctionMessageArgs,
-    ChatCompletionRequestToolMessageArgs, FinishReason,
-};
 use clipboard::{ClipboardContext, ClipboardProvider};
 use dotenvy::dotenv;
 use qrcode_generator::{to_image_from_str, QrCodeEcc};
-use serde_json::json;
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{stdout, BufReader, Cursor, Write};
+use std::io::{BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
@@ -21,11 +16,17 @@ use timers::{check_stopwatch, reset_stopwatch, start_stopwatch, stop_stopwatch};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::Registry;
+mod brain;
+mod config;
 mod default_device_sink;
+mod replay;
+mod stt;
 mod timers;
+mod tools;
 mod transcribe;
+mod tts_local;
+use brain::{Brain, Message};
 use chrono::{DateTime, Local};
-use futures::stream::StreamExt; // For `.next()` on FuturesOrdered.
 use std::thread;
 use tempfile::Builder;
 mod record;
@@ -33,15 +34,7 @@ use crate::default_device_sink::{
     default_device_name as get_default_output_device,
     list_output_devices as list_audio_output_devices, set_output_device, DefaultDeviceSink,
 };
-use async_openai::{
-    types::{
-        ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
-        ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestUserMessageArgs,
-        CreateChatCompletionRequestArgs, Voice,
-    },
-    Client,
-};
-use async_std::future;
+use async_openai::types::Voice;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -49,7 +42,6 @@ use enigo::{Enigo, KeyboardControllable};
 use rodio::{source::SineWave, Decoder, Source};
 use rdev::{listen, Event};
 use record::rec;
-use speakstream::ss;
 use std::error::Error;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -68,6 +60,19 @@ pub enum SubCommands {
     ShowKeyPresses,
     /// Lists the audio input devices on your system.
     ListDevices,
+    /// Runs a recorded wav through the whole pipeline as if you had just said it
+    /// (transcribe, brain turn, speech to files) and prints the timings. The turn
+    /// says it is a scripted test (client.name "quick-assistant-probe").
+    ReplayWav {
+        /// The recording to replay.
+        wav: PathBuf,
+        /// Where the spoken sentences are written (01.wav, 02.wav, ...).
+        #[arg(long, default_value = "replay-out")]
+        out_dir: PathBuf,
+        /// Really run any local tool the brain calls (off: tools answer "not run in a replay").
+        #[arg(long)]
+        run_tools: bool,
+    },
 }
 
 #[derive(clap::ValueEnum, Clone, Debug)]
@@ -99,14 +104,6 @@ impl From<VoiceEnum> for Voice {
     }
 }
 
-#[derive(Debug)]
-enum Message {
-    System { content: String },
-    User { content: String },
-    Assistant { content: String },
-    Tool { content: String },
-    Function { fn_name: String, content: String },
-}
 
 fn error_and_panic(s: &str) -> ! {
     error!("A fatal error occurred: {}", s);
@@ -200,6 +197,22 @@ mod tests {
         match get_clipboard_string() {
             Ok(contents) => assert_eq!(contents, "test123"),
             Err(_) => {}
+        }
+    }
+
+    #[test]
+    fn every_offered_tool_has_a_handler_in_call_fn() {
+        // The one tool list (tools.rs) and the one place tools run (call_fn)
+        // must agree, or a brain is offered a tool that does nothing.
+        let source = include_str!("main.rs");
+        let body = &source[source.find("fn call_fn(").unwrap()..];
+        let body = &body[..body.find("\nfn set_up_logging").unwrap()];
+        for tool in tools::all() {
+            assert!(
+                body.contains(&format!("\"{}\" =>", tool.name)),
+                "{} is offered to the brain but call_fn has no arm for it",
+                tool.name
+            );
         }
     }
 
@@ -1335,6 +1348,148 @@ static PLAY_AUDIO: LazyLock<Box<dyn Fn(&Path) + Send + Sync>> = LazyLock::new(||
     })
 });
 
+/// Builds the voice: Piper when speech is local, OpenAI's voices otherwise.
+fn build_speak_stream(
+    settings: &config::Settings,
+    voice: Voice,
+    speed: f32,
+    tick: bool,
+    duck_level: Option<f32>,
+) -> anyhow::Result<(SpeakStream, String)> {
+    match settings.tts {
+        config::SpeechEngine::Openai => Ok((
+            SpeakStream::new(voice, speed, tick, duck_level),
+            "OpenAI TTS".to_string(),
+        )),
+        config::SpeechEngine::Local => {
+            let synth = local_piper(settings)?;
+            let what = format!("local Piper ({})", synth.1);
+            Ok((
+                SpeakStream::with_synth(Arc::new(synth.0), voice, speed, tick, duck_level),
+                what,
+            ))
+        }
+    }
+}
+
+/// The Piper binary and voice from the config, or the defaults README names.
+fn local_piper(settings: &config::Settings) -> anyhow::Result<(tts_local::PiperSynth, String)> {
+    let bin = settings
+        .piper_bin
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "piper.exe" } else { "piper" }));
+    let voice = settings
+        .piper_voice
+        .clone()
+        .unwrap_or_else(|| stt::models_dir().join(tts_local::DEFAULT_PIPER_VOICE));
+    let name = voice
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let synth = tts_local::PiperSynth::new(&bin, &voice).with_context(|| {
+        "local speech needs Piper: set piper_bin and piper_voice in the config (README, \"Local speech\"), or tts = \"openai\""
+    })?;
+    Ok((synth, name))
+}
+
+fn build_transcriber(settings: &config::Settings) -> anyhow::Result<stt::Transcriber> {
+    match settings.stt {
+        config::SpeechEngine::Openai => Ok(stt::Transcriber::openai()),
+        config::SpeechEngine::Local => stt::Transcriber::local(settings.whisper_model.as_deref()),
+    }
+}
+
+/// Builds the configured brain and says which one is live. Runs on the
+/// brain's own thread (a brain owns a runtime).
+fn build_brain(settings: &config::Settings, model: &str, probe: bool) -> (Box<dyn Brain>, String) {
+    match (settings.brain, &settings.http) {
+        (config::BrainKind::Http, Some(http_cfg)) => {
+            let mut brain = brain::http::HttpBrain::new(http_cfg.clone());
+            if probe {
+                brain = brain.into_probe();
+            }
+            match brain.hello() {
+                Ok(_) => {
+                    let line = brain.describe();
+                    (Box::new(brain), line)
+                }
+                Err(err) => {
+                    let why = format!("the http brain did not answer hello: {err:#}");
+                    match settings.fallback {
+                        Some(config::BrainKind::Openai) if env::var("OPENAI_API_KEY").is_ok() => {
+                            let fallback = brain::openai::OpenAiBrain::new(model.to_string());
+                            let line = format!("{} (FALLBACK: {why})", fallback.describe());
+                            (Box::new(fallback), line)
+                        }
+                        _ => {
+                            let line = format!(
+                                "{} (no fallback configured; each turn will try it again: {why})",
+                                brain.describe()
+                            );
+                            (Box::new(brain), line)
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let brain = brain::openai::OpenAiBrain::new(model.to_string());
+            let line = brain.describe();
+            (Box::new(brain), line)
+        }
+    }
+}
+
+/// The client side of a turn: printing, speaking, running tools, the key.
+struct ClientIo<'a> {
+    speak: &'a Arc<Mutex<SpeakStream>>,
+    should_stop: &'a Arc<Mutex<bool>>,
+    llm_messages_tx: flume::Sender<Message>,
+    filter: brain::SpokenFilter,
+    first_text_logged: bool,
+}
+
+impl brain::TurnIo for ClientIo<'_> {
+    fn say(&mut self, text: &str) {
+        if !self.first_text_logged {
+            info!("First reply text of the turn");
+            self.first_text_logged = true;
+        }
+        print!("{}", text);
+        let mut speak = self.speak.lock().unwrap();
+        for action in self.filter.push(text) {
+            match action {
+                brain::Speak::Token(t) => speak.add_token(&t),
+                brain::Speak::CompleteSentence => speak.complete_sentence(),
+            }
+        }
+    }
+
+    fn new_reply(&mut self) {
+        self.filter = brain::SpokenFilter::new();
+    }
+
+    fn call_tool(&mut self, name: &str, args_json: &str) -> Option<String> {
+        call_fn(name, args_json, self.llm_messages_tx.clone(), self.speak)
+    }
+
+    fn should_stop(&self) -> bool {
+        *self.should_stop.lock().unwrap()
+    }
+
+    fn fail_with_sound(&mut self, line: &str) {
+        println_error(line);
+        PLAY_AUDIO(FAILED_TEMP_FILE.path());
+    }
+
+    fn fail_out_loud(&mut self, line: &str) {
+        println_error(line);
+        let mut speak = self.speak.lock().unwrap();
+        speak.add_token(line);
+        speak.complete_sentence();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let _guard = set_up_logging(&LOGS_DIR);
@@ -1343,58 +1498,63 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let opt = options::Opt::parse();
     let _ = dotenv();
-
-    let ai_voice: Voice = match opt.ai_voice {
-        Some(voice) => voice.into(),
-        None => Voice::Echo,
-    };
-    // `--duck` is a flag; other apps play at half volume while the assistant speaks.
-    let duck_level = if opt.duck { Some(0.5) } else { None };
-    let mut speak_stream = ss::SpeakStream::new(ai_voice, opt.speech_speed, opt.tick, duck_level);
-    if opt.mute {
-        speak_stream.mute();
+    if let Some(api_key) = &opt.api_key {
+        env::set_var("OPENAI_API_KEY", api_key);
     }
-    let speak_stream_mutex = Arc::new(Mutex::new(speak_stream));
+
+    // Which brain, and where speech runs: the config file, then the flags.
+    let (file_config, config_path) = config::load(opt.config.as_deref())?;
+    let settings = config::settle(
+        &file_config,
+        &config::Overrides { brain: opt.brain, stt: opt.stt, tts: opt.tts },
+        &|k| env::var(k).ok(),
+    )?;
+    if let Some(path) = &config_path {
+        println!("Config: {}", path.display());
+    }
 
     match opt.subcommands {
-        Some(subcommand) => {
-            match subcommand {
-                SubCommands::ShowKeyPresses => {
-                    println!("Press keys to see their codes. Press Ctrl+C to exit. Once you've figured out what key you want to use for push to talk, pass it to easy-tran using the --ptt-key argument. Or pass the number to the --special-ptt-key argument if the key is Unknown(number).");
+        Some(SubCommands::ShowKeyPresses) => {
+            println!("Press keys to see their codes. Press Ctrl+C to exit. Once you've figured out what key you want to use for push to talk, pass it to easy-tran using the --ptt-key argument. Or pass the number to the --special-ptt-key argument if the key is Unknown(number).");
 
-                    fn show_keys_callback(event: Event) {
-                        if let rdev::EventType::KeyPress(key) = event.event_type {
-                            println!("Key pressed: {:?}", key);
-                        }
-                    }
-
-                    // This will block.
-                    if let Err(error) = listen(show_keys_callback) {
-                        println_error(&format!("Failed to listen to key presses: {:?}", error));
-                    }
-                }
-                SubCommands::ListDevices => {
-                    let host = cpal::default_host();
-
-                    // Set up the input device and stream with the default input config.
-                    host.default_input_device();
-                    let devices = host
-                        .input_devices()
-                        .context("Failed to get list of input devices")?;
-
-                    for device in devices {
-                        let device_name = match device.name() {
-                            Ok(name) => name,
-                            Err(err) => {
-                                println_error(&format!("Failed to get device name: {:?}", err));
-                                continue;
-                            }
-                        };
-                        println!("{:?}", device_name);
-                    }
+            fn show_keys_callback(event: Event) {
+                if let rdev::EventType::KeyPress(key) = event.event_type {
+                    println!("Key pressed: {:?}", key);
                 }
             }
 
+            // This will block.
+            if let Err(error) = listen(show_keys_callback) {
+                println_error(&format!("Failed to listen to key presses: {:?}", error));
+            }
+            Ok(())
+        }
+        Some(SubCommands::ListDevices) => {
+            let host = cpal::default_host();
+            let devices = host
+                .input_devices()
+                .context("Failed to get list of input devices")?;
+            for device in devices {
+                match device.name() {
+                    Ok(name) => println!("{:?}", name),
+                    Err(err) => println_error(&format!("Failed to get device name: {:?}", err)),
+                }
+            }
+            Ok(())
+        }
+        Some(SubCommands::ReplayWav { wav, out_dir, run_tools }) => {
+            if settings.needs_openai_key() && env::var("OPENAI_API_KEY").is_err() {
+                println!("OPENAI_API_KEY not set, and this config uses OpenAI.");
+                return Ok(());
+            }
+            let model = opt.model.clone();
+            let speed = opt.speech_speed;
+            let report = thread::spawn(move || {
+                replay::run(&settings, &model, &wav, &out_dir, speed, run_tools)
+            })
+            .join()
+            .map_err(|_| "the replay thread panicked")??;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         // Run AI
@@ -1417,15 +1577,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 },
             };
 
-            if let Some(api_key) = opt.api_key {
-                env::set_var("OPENAI_API_KEY", api_key);
-            }
-
-            // Fail if OPENAI_API_KEY is not set
-            if env::var("OPENAI_API_KEY").is_err() {
-                println!("OPENAI_API_KEY not set. Please pass your API key as an argument or assign is to the 'OPENAI_API_KEY' env var using terminal or .env file.");
+            // Only a config that uses OpenAI needs its key.
+            if settings.needs_openai_key() && env::var("OPENAI_API_KEY").is_err() {
+                println!("OPENAI_API_KEY not set. Please pass your API key as an argument or assign is to the 'OPENAI_API_KEY' env var using terminal or .env file. (Or choose brain = \"http\" with local speech: see the README.)");
                 return Ok(());
             }
+
+            let ai_voice: Voice = match opt.ai_voice.clone() {
+                Some(voice) => voice.into(),
+                None => Voice::Echo,
+            };
+            // `--duck` is a flag; other apps play at half volume while the assistant speaks.
+            let duck_level = if opt.duck { Some(0.5) } else { None };
+            let (mut speak_stream, voice_line) =
+                build_speak_stream(&settings, ai_voice, opt.speech_speed, opt.tick, duck_level)?;
+            if opt.mute {
+                speak_stream.mute();
+            }
+            let speak_stream_mutex = Arc::new(Mutex::new(speak_stream));
 
             let (key_handler_tx, key_handler_rx): (flume::Sender<Event>, flume::Receiver<Event>) =
                 flume::unbounded();
@@ -1503,6 +1672,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 // stop any alarms
                                 audible_timers.stop_alarm();
                                 play_ptt_release_sound();
+                                info!("Push-to-talk key released (key-up)");
 
                                 // get elapsed time since recording started
                                 let elapsed_option = match recording_start.elapsed() {
@@ -1585,11 +1755,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
             // Create user audio to text thread
             // This thread listens to the audio recorder thread and transcribes the audio
-            // before feeding it to the AI assistant.
+            // before feeding it to the brain.
+            let (ready_tx, ready_rx) = flume::unbounded::<String>();
             let thread_speak_stream_mutex = speak_stream_mutex.clone();
             let thread_llm_messages_tx = llm_messages_tx.clone();
+            let thread_settings = settings.clone();
+            let thread_ready_tx = ready_tx.clone();
             thread::spawn(move || {
-                let client = Client::new();
+                let started = std::time::Instant::now();
+                let transcriber = match build_transcriber(&thread_settings) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let _ = thread_ready_tx.send(format!("Speech-to-text FAILED to start: {err:#}"));
+                        return;
+                    }
+                };
+                let _ = thread_ready_tx.send(format!(
+                    "Speech-to-text: {} (ready in {} ms)",
+                    transcriber.describe(),
+                    started.elapsed().as_millis()
+                ));
 
                 let runtime = tokio::runtime::Runtime::new()
                     .context("Failed to create tokio runtime")
@@ -1602,36 +1787,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
                     info!("Transcribing user audio");
                     let mut tick_guard = TickGuard::start();
-                    let transcription_result = runtime.block_on(future::timeout(
-                        Duration::from_secs(10),
-                        transcribe::transcribe(&client, &audio_path),
-                    ));
+                    let started = std::time::Instant::now();
+                    let transcription = transcriber.transcribe(&runtime, &audio_path);
                     tick_guard.stop();
+                    info!("Transcribed in {} ms", started.elapsed().as_millis());
 
-                    let transcription_result = match transcription_result {
-                        Ok(transcription_result) => transcription_result,
-                        Err(err) => {
-                            println_error(&format!(
-                                "Failed to transcribe audio due to timeout: {:?}",
-                                err
-                            ));
-
-                            PLAY_AUDIO(FAILED_TEMP_FILE.path());
-
-                            continue;
-                        }
-                    };
-
-                    let transcription = match transcription_result {
+                    let transcription = match transcription {
                         Ok(transcription) => transcription,
                         Err(err) => {
-                            println_error(&format!("Failed to transcribe audio: {:?}", err));
+                            println_error(&format!("{err:#}"));
                             PLAY_AUDIO(FAILED_TEMP_FILE.path());
                             continue;
                         }
                     };
 
-                    if transcription.is_empty() {
+                    if transcription.trim().is_empty() {
                         println!("No transcription");
                         info!("User transcription was empty. Aborting LLM response.");
                         continue;
@@ -1645,698 +1815,48 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
             });
 
-            // Create AI thread
-            // This thread receives new llm messages and processes them with the AI.
+            // Create the brain thread
+            // This thread receives new messages and has the brain answer them.
             let thread_llm_should_stop_mutex = llm_should_stop_mutex.clone();
             let thread_speak_stream_mutex = speak_stream_mutex.clone();
+            let thread_settings = settings.clone();
+            let model = opt.model.clone();
             thread::spawn(move || {
-                let client = Client::new();
-                let mut message_history: Vec<ChatCompletionRequestMessage> = Vec::new();
-
-                message_history.push(
-                    ChatCompletionRequestSystemMessageArgs::default()
-                        .content("You are a desktop voice assistant. The messages you receive from the user are voice transcriptions. Your responses will be spoken out loud by a text to speech engine. You should be helpful but concise. As conversations should be a back and forth. Don't make audio clips that run on for more than 15 seconds. Also don't ask 'if I would like to know more'. If you are told to set a timer, you should always call the \"set_timer_at\" function.")
-                        .build()
-                        .unwrap()
-                        .into(),
-                );
-
-                let runtime = tokio::runtime::Runtime::new()
-                    .context("Failed to create tokio runtime")
-                    .unwrap();
+                let (mut brain, line) = build_brain(&thread_settings, &model, false);
+                let _ = ready_tx.send(format!("Brain: {line}"));
 
                 for llm_message in llm_messages_rx.iter() {
-                    // convert message type to ChatCompletionRequestMessage
-                    match llm_message {
-                        Message::System { content } => {
-                            message_history.push(
-                                ChatCompletionRequestSystemMessageArgs::default()
-                                    .content(content)
-                                    .build()
-                                    .unwrap()
-                                    .into(),
-                            );
-                        }
-                        Message::User { content } => {
-                            // Add time header to user message
-                            let time_header = format!("Local Time: {}", Local::now());
-                            let user_message = time_header + "\n" + &content;
+                    // The key stops a turn only while it runs: a fresh turn starts unstopped.
+                    *thread_llm_should_stop_mutex.lock().unwrap() = false;
 
-                            message_history.push(
-                                ChatCompletionRequestUserMessageArgs::default()
-                                    .content(user_message)
-                                    .build()
-                                    .unwrap()
-                                    .into(),
-                            );
-
-                            println!("{}", "You: ".truecolor(0, 255, 0));
-                            println!("{}", content);
-                            info!("User transcription: \"{}\"", truncate(&content, 20));
-                        }
-                        Message::Assistant { content } => {
-                            message_history.push(
-                                ChatCompletionRequestAssistantMessageArgs::default()
-                                    .content(content)
-                                    .build()
-                                    .unwrap()
-                                    .into(),
-                            );
-                        }
-                        Message::Tool { content } => {
-                            message_history.push(
-                                ChatCompletionRequestToolMessageArgs::default()
-                                    .content(content)
-                                    .build()
-                                    .unwrap()
-                                    .into(),
-                            );
-                        }
-                        Message::Function { content, fn_name } => {
-                            message_history.push(
-                                ChatCompletionRequestFunctionMessageArgs::default()
-                                    .content(content)
-                                    .name(fn_name)
-                                    .build()
-                                    .unwrap()
-                                    .into(),
-                            );
-                        }
+                    let mut io = ClientIo {
+                        speak: &thread_speak_stream_mutex,
+                        should_stop: &thread_llm_should_stop_mutex,
+                        llm_messages_tx: llm_messages_tx.clone(),
+                        filter: brain::SpokenFilter::new(),
+                        first_text_logged: false,
                     };
-
-                    // Make sure the LLM token generation is allowed to start
-                    // It should only be stopped when the LLM is running.
-                    // Since it's not running now, it should be allowed to start.
-                    let mut llm_should_stop = thread_llm_should_stop_mutex.lock().unwrap();
-                    *llm_should_stop = false;
-                    drop(llm_should_stop);
-
-                    // repeatedly create request until it's answered
-                    let mut displayed_ai_label = false;
-                    'request: loop {
-                        debug!("Entered chat completion request loop");
-                        let mut ai_content = String::new();
-                        let request = CreateChatCompletionRequestArgs::default()
-                            // .model("gpt-3.5-turbo")
-                            .model(&opt.model)
-                            .max_tokens(512u16)
-                            .messages(message_history.clone())
-                            .functions([
-                                ChatCompletionFunctionsArgs::default()
-                                .description("Sets the brightness of the device's screen.")
-                                .name("set_screen_brightness")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "brightness": {
-                                                "type": "string",
-                                                "description": "The brightness of the screen. A number between 0 and 100.",
-                                            },
-                                        },
-                                        "required": ["brightness"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("media_controls")
-                                    .description("Plays/Pauses/Seeks media.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "media_button": { "type": "string", "enum": ["MediaStop", "MediaNextTrack", "MediaPlayPause", "MediaPrevTrack", "VolumeUp", "VolumeDown", "VolumeMute"] },
-                                        },
-                                        "required": ["media_button"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("set_volume")
-                                    .description("Sets the system volume on Windows to a value between 0 and 100.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": { "volume": { "type": "integer" } },
-                                        "required": ["volume"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("open_application")
-                                    .description("naively opens an application by pressing the super key to open system search and then types the name of the application and presses enter.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "application": { "type": "string" },
-                                        },
-                                        "required": ["application"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("open_logs_folder")
-                                    .description("Opens this program's logging folder in the default file browser for the user to see.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("open_openai_billing")
-                                    .description("Opens the OpenAI usage dashboard in the default web browser.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("open_assistance_repo")
-                                    .description("Opens the AI Assistance repository in the default web browser.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("sysinfo")
-                                    .description("Returns this system's information.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("get_system_processes")
-                                    .description("Returns this system's processes with their pid, name, start_time, runtime, status, cpu_usage, exe_path and other information.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("kill_processes_with_name")
-                                    .description("Kills all processes with a given name. ALWAYS call \"get_system_processes\" first to get the name of the process you want to kill.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "process_name": { "type": "string" },
-                                        },
-                                        "required": ["process_name"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("speedtest")
-                                    .description("Runs an internet speedtest and returns the results.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("set_timer_at")
-                                    .description("Sets a timer to go off at a specific time. Pass the time as rfc3339 datetime string. Example: \"2024-12-04T00:44:00-08:00\". The description field is optional, add descriptions that will tell you what to remind the user to do, if anything, after the timer goes off.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "time": { "type": "string" },
-                                            "description": { "type": "string" },
-                                        },
-                                        "required": ["time"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("check_on_timers")
-                                    .description("Displays all timers that are currently set. The time they are set to go off and the duration remaining until they go off.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("delete_timer_by_id")
-                                    .description("Deletes a timer by it's ID. Pass the ID of the timer you want to delete. To get the ID of a timer, call the \"check_on_timers\" function.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "timer_id": { "type": "integer" },
-                                        },
-                                        "required": ["timer_id"],
-                                    }))
-                                    .build().unwrap(),
-
-                                    ChatCompletionFunctionsArgs::default()
-                                    .name("show_live_log_stream")
-                                    .description("Shows live updates of the log file via opening powershell and running 'Get-Content -Path \"path/to/log/file\" -Wait'.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("set_clipboard")
-                                    .description("Sets the clipboard to the given text.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "clipboard_text": { "type": "string" },
-                                        },
-                                        "required": ["clipboard_text"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("get_clipboard")
-                                    .description("Returns the current clipboard text.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("qr_to_clipboard")
-                                    .description("Copies a QR code image for the given text to the clipboard.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": { "text": { "type": "string" } },
-                                        "required": ["text"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("set_speech_speed")
-                                    .description("Sets how fast the AI voice speaks. Speed must be between 0.5 and 100.0.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": { "speed": { "type": "number" } },
-                                        "required": ["speed"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("get_speech_speed")
-                                    .description("Returns the current AI voice speech speed.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("mute_speech")
-                                    .description("Mutes the AI voice so no speech is played.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("unmute_speech")
-                                    .description("Unmutes the AI voice so responses are spoken again.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("set_voice")
-                                    .description("Changes the AI speaking voice. Pass one of: alloy, ash, coral, echo, fable, onyx, nova, sage, shimmer.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": { "voice": { "type": "string" } },
-                                        "required": ["voice"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("get_voice")
-                                    .description("Returns the name of the current AI voice.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                              ChatCompletionFunctionsArgs::default()
-                                    .name("get_location")
-                                    .description("Returns an approximate location based on the machine's IP address.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("list_output_devices")
-                                    .description("Lists available audio output devices. The default device is marked with '(Default)'.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("set_output_device")
-                                    .description("Sets the audio output device by name. Pass 'Default Audio Output Device' to use the system default.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": { "device_name": { "type": "string" } },
-                                        "required": ["device_name"],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("start_stopwatch")
-                                    .description("Starts the stopwatch. If already running, does nothing. If paused, resumes from where it left off.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("stop_stopwatch")
-                                    .description("Stops (pauses) the stopwatch and returns the total elapsed time. Can be resumed later with start_stopwatch.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("check_stopwatch")
-                                    .description("Returns the current elapsed time on the stopwatch without stopping it. Shows whether it's running or stopped.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("reset_stopwatch")
-                                    .description("Resets the stopwatch to zero and stops it if it's running.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {},
-                                        "required": [],
-                                    }))
-                                    .build().unwrap(),
-
-                                ChatCompletionFunctionsArgs::default()
-                                    .name("paste_clipboard_in_chunks")
-                                    .description("Takes the current clipboard contents, splits it into chunks of a specified character size, and pastes each chunk by emulating Ctrl+V followed by Enter. This sends each chunk as a separate message. Supports optional Discord markdown formatting: 'quote' adds '> ' prefix to each line, 'code' or 'codeblock' wraps in triple backticks (```). Use 'normal' or omit for no formatting.")
-                                    .parameters(json!({
-                                        "type": "object",
-                                        "properties": {
-                                            "chunk_size": {
-                                                "type": "integer",
-                                                "description": "The maximum number of characters per chunk. Must be greater than 0.",
-                                            },
-                                            "format": {
-                                                "type": "string",
-                                                "enum": ["normal", "quote", "code", "codeblock"],
-                                                "description": "Optional formatting style. 'quote' adds '> ' to each line for Discord quotes. 'code' or 'codeblock' wraps text in triple backticks for code blocks. 'normal' (default) pastes without formatting.",
-                                            },
-                                        },
-                                        "required": ["chunk_size"],
-                                    }))
-                                    .build().unwrap(),
-                            ])
-                            .build()
-                            .unwrap();
-
-                        let _tick_guard = TickGuard::start();
-                        let mut stream = match runtime.block_on(future::timeout(
-                            Duration::from_secs(15),
-                            client.chat().create_stream(request),
-                        )) {
-                            Ok(stream) => match stream {
-                                Ok(stream) => stream,
-                                Err(err) => {
-                                    println_error(&format!("Failed to create stream: {}", err));
-
-                                    PLAY_AUDIO(FAILED_TEMP_FILE.path());
-
-                                    break 'request;
-                                }
-                            },
-                            Err(err) => {
-                                println_error(&format!(
-                                    "Failed to create stream due to timeout: {:?}",
-                                    err
-                                ));
-
-                                PLAY_AUDIO(FAILED_TEMP_FILE.path());
-
-                                break 'request;
-                            }
-                        };
-
-                        let mut fn_name = String::new();
-                        let mut fn_args = String::new();
-                        let mut inside_code_block = false;
-                        let mut last_codeblock_line_option: Option<usize> = None;
-                        let mut figure_number = 1;
-
-                        debug!("Starting AI response token generation.");
-                        while let Some(result) = {
-                            match runtime
-                                .block_on(future::timeout(Duration::from_secs(15), stream.next()))
-                            {
-                                Ok(result) => result,
-                                Err(err) => {
-                                    println_error(&format!(
-                                        "Failed to get response from AI due to timeout: {:?}",
-                                        err
-                                    ));
-
-                                    PLAY_AUDIO(FAILED_TEMP_FILE.path());
-
-                                    break 'request;
-                                }
-                            }
-                        } {
-                            let mut llm_should_stop = thread_llm_should_stop_mutex.lock().unwrap();
-
-                            if *llm_should_stop {
-                                *llm_should_stop = false;
-
-                                info!("AI response token generation manually stopped.");
-
-                                // remember what the AI said so far.
-                                message_history.push(
-                                    ChatCompletionRequestAssistantMessageArgs::default()
-                                        .content(ai_content)
-                                        .build()
-                                        .unwrap()
-                                        .into(),
-                                );
-
-                                println!();
-
-                                break 'request;
-                            }
-                            drop(llm_should_stop);
-
-                            match result {
-                                Ok(response) => {
-                                    for chat_choice in response.choices {
-                                        #[allow(deprecated)]
-                                        if let Some(fn_call) = &chat_choice.delta.function_call {
-                                            if let Some(name) = &fn_call.name {
-                                                fn_name = name.clone();
-                                            }
-                                            if let Some(args) = &fn_call.arguments {
-                                                fn_args.push_str(args);
-                                            }
-                                        }
-                                        if let Some(finish_reason) = &chat_choice.finish_reason {
-                                            if matches!(finish_reason, FinishReason::FunctionCall) {
-                                                let func_response_option = call_fn(
-                                                    &fn_name,
-                                                    &fn_args,
-                                                    llm_messages_tx.clone(),
-                                                    &thread_speak_stream_mutex,
-                                                );
-
-                                                if let Some(func_response) = func_response_option {
-                                                    message_history.push(
-                                                        ChatCompletionRequestFunctionMessageArgs::default()
-                                                            .name(fn_name.clone())
-                                                            .content(func_response)
-                                                            .build()
-                                                            .unwrap()
-                                                            .into(),
-                                                    );
-
-                                                    continue 'request;
-                                                }
-                                            }
-                                        } else if let Some(content) = &chat_choice.delta.content {
-                                            if !displayed_ai_label {
-                                                println!("{}", "AI: ".truecolor(0, 0, 255));
-                                                displayed_ai_label = true;
-                                            }
-
-                                            print!("{}", content);
-                                            ai_content += content;
-
-                                            let mut last_non_empty_line_option = None;
-                                            // return the last non empty line and its line number
-                                            for (line_num, line_content) in
-                                                ai_content.lines().enumerate()
-                                            {
-                                                if !line_content.is_empty() {
-                                                    last_non_empty_line_option =
-                                                        Some((line_num, line_content));
-                                                }
-                                            }
-
-                                            fn mark_inside_code_block(
-                                                inside_code_block: &mut bool,
-                                                last_codeblock_line_option: &mut Option<usize>,
-                                                line_num: usize,
-                                                figure_number: &mut i32,
-                                                thread_speak_stream_mutex: &Arc<Mutex<SpeakStream>>,
-                                            ) {
-                                                *inside_code_block = true;
-                                                *last_codeblock_line_option = Some(line_num);
-
-                                                // add figure text
-                                                let see_figure_message =
-                                                    format!(". See figure {}... ", figure_number);
-                                                *figure_number += 1;
-                                                // speak figure message
-                                                let mut thread_speak_stream =
-                                                    thread_speak_stream_mutex.lock().unwrap();
-                                                thread_speak_stream.add_token(&see_figure_message);
-                                                drop(thread_speak_stream);
-
-                                                // Tells the ai voice to speak the remaining text in the buffer
-                                                let mut thread_speak_stream =
-                                                    thread_speak_stream_mutex.lock().unwrap();
-                                                thread_speak_stream.complete_sentence();
-                                                drop(thread_speak_stream);
-                                            }
-
-                                            if let Some((line_num, line_content)) =
-                                                last_non_empty_line_option
-                                            {
-                                                match last_codeblock_line_option {
-                                                    Some(last_codeblock_line) => {
-                                                        if last_codeblock_line != line_num {
-                                                            match inside_code_block {
-                                                                false => {
-                                                                    if line_content
-                                                                        .starts_with("```")
-                                                                    {
-                                                                        mark_inside_code_block(&mut inside_code_block, &mut last_codeblock_line_option, line_num, &mut figure_number, &thread_speak_stream_mutex);
-                                                                    }
-                                                                }
-                                                                true => {
-                                                                    if line_content.ends_with("```")
-                                                                    {
-                                                                        inside_code_block = false;
-
-                                                                        last_codeblock_line_option = Some(line_num);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    None => {
-                                                        if line_content.starts_with("```") {
-                                                            mark_inside_code_block(
-                                                                &mut inside_code_block,
-                                                                &mut last_codeblock_line_option,
-                                                                line_num,
-                                                                &mut figure_number,
-                                                                &thread_speak_stream_mutex,
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            if !inside_code_block {
-                                                let mut thread_speak_stream =
-                                                    thread_speak_stream_mutex.lock().unwrap();
-                                                thread_speak_stream.add_token(content);
-                                                drop(thread_speak_stream);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(_err) => {
-                                    println!("error: {_err}");
-                                    warn!("OpenAI API response error: {:?}", _err);
-                                    if message_history.len() > 1 {
-                                        // remove 1 instead of 0 because the first message is a system message
-                                        message_history.remove(1);
-
-                                        println!(
-                                            "Removed message from message history. There are now {} remembered messages",
-                                            message_history.len()
-                                        );
-                                        debug!(
-                                            "Removed message from message history. There are now {} remembered messages",
-                                            message_history.len()
-                                        );
-                                    }
-                                    continue 'request;
-                                }
-                            }
-                            stdout().flush().unwrap();
-                        }
-                        println!();
-
-                        message_history.push(
-                            ChatCompletionRequestAssistantMessageArgs::default()
-                                .content(ai_content)
-                                .build()
-                                .unwrap()
-                                .into(),
-                        );
-                        break;
-                    }
+                    brain.turn(llm_message, &mut io);
 
                     // Tells the ai voice to speak the remaining text in the buffer
-                    let mut thread_speak_stream = thread_speak_stream_mutex.lock().unwrap();
-                    thread_speak_stream.complete_sentence();
-                    drop(thread_speak_stream);
-                    debug!("AI token generation complete.");
+                    thread_speak_stream_mutex.lock().unwrap().complete_sentence();
+                    debug!("Brain turn complete.");
                 }
             });
 
+            // One status line each: which brain is live, how it listens, how it speaks.
+            for _ in 0..2 {
+                match ready_rx.recv_timeout(Duration::from_secs(600)) {
+                    Ok(line) => {
+                        println!("{}", line.truecolor(255, 200, 0));
+                        info!("{}", line);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let voice_line = format!("Voice: {voice_line}");
+            println!("{}", voice_line.truecolor(255, 200, 0));
+            info!("{}", voice_line);
             info!("System ready");
 
             // Have this main thread receive events and send them to the key handler thread

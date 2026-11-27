@@ -6,6 +6,14 @@ default-run = "quick-assistant"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+default = ["local-stt"]
+# Local speech-to-text with whisper.cpp (needs cmake and clang to build).
+# `cargo build --no-default-features` leaves it out; then only `stt = "openai"` works.
+local-stt = ["dep:whisper-rs"]
+# whisper.cpp on an NVIDIA GPU (needs the CUDA toolkit at build time).
+cuda = ["local-stt", "whisper-rs/cuda"]
+
 [dependencies]
 anyhow = "1.0.75"
 async-openai = "0.28.3"
@@ -36,10 +44,10 @@ sysinfo = "0.32.1"
 csv = "1.3.1"
 humantime = "2.1.0"
 clipboard = "0.5.0"
-reqwest = { version = "0.12.1", features = ["json"] }
+reqwest = { version = "0.12.1", features = ["json", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 once_cell = "1.19.0"
-speakstream = { path = "../speakstream" }
+speakstream = { git = "https://github.com/sloganking/speakstream", rev = "39cdbd7eaebb9666b29d5b7b7ac931243f2f3803" }
 windows = { version = "0.52.0", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -51,3 +59,5 @@ windows = { version = "0.52.0", features = [
 easy_rdev_key = "0.1.0"
 qrcode-generator = { version = "5.0.0", features = ["image"] }
 arboard = "3.6.0"
+toml = "0.8"
+whisper-rs = { version = "0.16.0", optional = true }

@@ -1,4 +1,6 @@
+use crate::config::{BrainKind, SpeechEngine};
 use crate::{SubCommands, VoiceEnum};
+use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -55,6 +57,24 @@ pub struct Opt {
     /// Defaults to "gpt-4.1".
     #[arg(long, default_value_t = String::from("gpt-4.1"))]
     pub model: String,
+
+    /// The config file (TOML) that picks the brain and speech engines.
+    /// Defaults to <config dir>/quick-assistant/config.toml; see the README.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Which brain answers: `openai` (default) or `http` (your own agent,
+    /// set up in the config file). Beats the config file.
+    #[arg(long, value_enum)]
+    pub brain: Option<BrainKind>,
+
+    /// Where speech-to-text runs. Default: `local` for the http brain, `openai` for openai.
+    #[arg(long, value_enum)]
+    pub stt: Option<SpeechEngine>,
+
+    /// Where text-to-speech runs. Default: `local` for the http brain, `openai` for openai.
+    #[arg(long, value_enum)]
+    pub tts: Option<SpeechEngine>,
 
     #[clap(subcommand)]
     pub subcommands: Option<SubCommands>,
