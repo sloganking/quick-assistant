@@ -1423,7 +1423,7 @@ fn build_brain(settings: &config::Settings, model: &str, probe: bool) -> (Box<dy
                         }
                         _ => {
                             let line = format!(
-                                "{} (no fallback configured; each turn will try it again: {why})",
+                                "{} (no usable fallback; each turn will try it again: {why})",
                                 brain.describe()
                             );
                             (Box::new(brain), line)
